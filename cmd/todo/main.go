@@ -10,27 +10,80 @@ import (
 	"strconv"
 
 	"github.com/alexander-pogorelov/go-basic-homeworks/internal/cli"
+	"github.com/alexander-pogorelov/go-basic-homeworks/internal/events"
+	"github.com/alexander-pogorelov/go-basic-homeworks/internal/logger"
 	"github.com/alexander-pogorelov/go-basic-homeworks/internal/model"
 	"github.com/alexander-pogorelov/go-basic-homeworks/internal/storage"
+	"github.com/alexander-pogorelov/go-basic-homeworks/internal/worker"
 )
 
 var ErrInvalidID = errors.New("ID должен быть целым числом")
 
 func main() {
-	store := storage.NewMemoryStorage()
-	storage.Seed(store)
-	scanner := bufio.NewScanner(os.Stdin)
+	bus := events.NewEventBus(16)
+	log := logger.StdLogger{}
 
-	if err := run(store, scanner); err != nil {
+	store := storage.NewMemoryStorage(nil)
+	storage.Seed(store)
+	store.SetEventBus(bus)
+
+	pool := worker.NewPool(3, 16)
+	pool.Start()
+
+	processingDone := make(chan struct{})
+	go func() {
+		defer close(processingDone)
+
+		eventsCh := bus.EventChannel()
+		resultsCh := pool.ResultChannel()
+		doneCh := pool.DoneChannel()
+
+		for {
+			select {
+			case ev, ok := <-eventsCh:
+				if !ok {
+					eventsCh = nil
+					continue
+				}
+				log.Log(ev)
+
+			case task, ok := <-resultsCh:
+				if !ok {
+					resultsCh = nil
+					continue
+				}
+				if err := store.Update(&task); err != nil {
+					fmt.Println("Ошибка обновления:", err)
+				}
+
+			case _, ok := <-doneCh:
+				if !ok {
+					doneCh = nil
+					continue
+				}
+			}
+
+			if eventsCh == nil && resultsCh == nil && doneCh == nil {
+				return
+			}
+		}
+	}()
+
+	scanner := bufio.NewScanner(os.Stdin)
+	if err := run(store, pool, scanner); err != nil {
 		if errors.Is(err, io.EOF) {
 			fmt.Println("Ввод закончился, выходим.")
-			return
+		} else {
+			fmt.Println("Ошибка:", err)
 		}
-		fmt.Println("Ошибка:", err)
 	}
+
+	pool.CloseJobs()
+	bus.Close()
+	<-processingDone
 }
 
-func run(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
+func run(store *storage.MemoryStorage, pool *worker.Pool, scanner *bufio.Scanner) error {
 	for {
 		printMenu()
 		command, err := readLine(scanner)
@@ -63,10 +116,14 @@ func run(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 				return err
 			}
 		case "7":
+			if err := handleNewTasks(store, pool); err != nil {
+				return err
+			}
+		case "8":
 			fmt.Println("Выход.")
 			return nil
 		default:
-			fmt.Printf("Неизвестная команда %q. Введите 1, 2, 3, 4, 5, 6 или 7.\n", command)
+			fmt.Printf("Неизвестная команда %q. Введите 1–8.\n", command)
 		}
 	}
 }
@@ -80,7 +137,8 @@ func printMenu() {
 	fmt.Println("  4 - удалить задачу")
 	fmt.Println("  5 - отфильтровать задачи по статусам")
 	fmt.Println("  6 - добавить новую задачу")
-	fmt.Println("  7 - выйти")
+	fmt.Println("  7 - обработать все задачи со статусом «новая»")
+	fmt.Println("  8 - выйти")
 	fmt.Print("Выберите пункт: ")
 }
 
@@ -126,6 +184,19 @@ func handleListByID(store *storage.MemoryStorage, scanner *bufio.Scanner) error 
 	return nil
 }
 
+func handleNewTasks(store *storage.MemoryStorage, pool *worker.Pool) error {
+	tasks := store.FilterByStatus(model.StatusNew)
+	if len(tasks) == 0 {
+		fmt.Println("Нет задач со статусом «новая».")
+		return nil
+	}
+	fmt.Printf("Отправлено на обработку: %d\n", len(tasks))
+	for _, t := range tasks {
+		pool.Submit(*t)
+	}
+	return nil
+}
+
 func updateTaskStatus(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 	fmt.Println()
 	fmt.Print("Введите ID задачи: ")
@@ -149,6 +220,9 @@ func updateTaskStatus(store *storage.MemoryStorage, scanner *bufio.Scanner) erro
 		return nil
 	}
 	if err := t.Update(t.Title(), status); err != nil {
+		return handleError(err)
+	}
+	if err := store.Update(t); err != nil {
 		return handleError(err)
 	}
 	fmt.Println("Задача успешно обновлена.")
@@ -192,7 +266,6 @@ func addTask(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 	if err != nil {
 		return handleError(err)
 	}
-
 	fmt.Print("Введите статус задачи: ")
 	status, err := readLine(scanner)
 	if err != nil {
