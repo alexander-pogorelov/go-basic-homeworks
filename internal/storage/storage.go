@@ -4,6 +4,7 @@ package storage
 import (
 	"errors"
 
+	"github.com/alexander-pogorelov/go-basic-homeworks/internal/events"
 	"github.com/alexander-pogorelov/go-basic-homeworks/internal/model"
 )
 
@@ -15,15 +16,22 @@ type MemoryStorage struct {
 	tasks  []*model.Task
 	byID   map[int]*model.Task
 	nextID int
+	bus    *events.EventBus
 }
 
-// NewMemoryStorage создаёт пустое хранилище задач
-func NewMemoryStorage() *MemoryStorage {
+// NewMemoryStorage создаёт пустое хранилище задач.
+func NewMemoryStorage(bus *events.EventBus) *MemoryStorage {
 	return &MemoryStorage{
 		tasks:  make([]*model.Task, 0),
 		byID:   make(map[int]*model.Task),
 		nextID: 1,
+		bus:    bus,
 	}
+}
+
+// SetEventBus устанавливает EventBus в MemoryStorage
+func (s *MemoryStorage) SetEventBus(bus *events.EventBus) {
+	s.bus = bus
 }
 
 // Add сохраняет задачу в хранилище, присваивая ей следующий свободный ID.
@@ -32,6 +40,8 @@ func (s *MemoryStorage) Add(task *model.Task) {
 	s.tasks = append(s.tasks, task)
 	s.byID[task.ID()] = task
 	s.nextID++
+
+	s.emit(model.NewEvent(model.TaskAdded, task))
 }
 
 // GetByID возвращает задачу с указанным ID.
@@ -45,17 +55,20 @@ func (s *MemoryStorage) GetByID(id int) (*model.Task, error) {
 
 // Delete удаляет задачу с указанным ID.
 func (s *MemoryStorage) Delete(id int) error {
-	if _, ok := s.byID[id]; !ok {
+	t, ok := s.byID[id]
+	if !ok {
 		return ErrTaskNotFound
 	}
 	delete(s.byID, id)
-	for i, t := range s.tasks {
-		if t.ID() == id {
+	for i, item := range s.tasks {
+		if item.ID() == id {
 			s.tasks = append(s.tasks[:i], s.tasks[i+1:]...)
-			return nil
+			break
 		}
 	}
-	return ErrTaskNotFound
+
+	s.emit(model.NewEvent(model.TaskDeleted, t))
+	return nil
 }
 
 // Update сохраняет изменения существующей задачи.
@@ -71,6 +84,7 @@ func (s *MemoryStorage) Update(task *model.Task) error {
 	for i, t := range s.tasks {
 		if t.ID() == id {
 			s.tasks[i] = task
+			s.emit(model.NewEvent(model.TaskUpdated, task))
 			return nil
 		}
 	}
@@ -94,4 +108,10 @@ func (s *MemoryStorage) FilterByStatus(status model.Status) []*model.Task {
 		}
 	}
 	return result
+}
+
+func (s *MemoryStorage) emit(event model.Event) {
+	if s.bus != nil {
+		s.bus.Emit(event)
+	}
 }
