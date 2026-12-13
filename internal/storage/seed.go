@@ -14,6 +14,9 @@ func Seed(s *MemoryStorage) {
 		{"Сделать ДЗ", string(model.StatusInProgress)},
 		{"Купить книгу", string(model.StatusCompleted)},
 		{"Пересмотреть лекцию", string(model.StatusInProgress)},
+		{"Разобрать почту", string(model.StatusNew)},
+		{"Написать отчет", string(model.StatusNew)},
+		{"Отремонтировать автомобиль", string(model.StatusNew)},
 	}
 	for _, item := range seed {
 		t, err := model.NewTask(item.title, item.status)
