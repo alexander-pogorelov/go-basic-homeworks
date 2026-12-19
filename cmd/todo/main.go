@@ -3,11 +3,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 
 	"github.com/alexander-pogorelov/go-basic-homeworks/internal/cli"
 	"github.com/alexander-pogorelov/go-basic-homeworks/internal/events"
@@ -20,6 +23,9 @@ import (
 var ErrInvalidID = errors.New("ID должен быть целым числом")
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	bus := events.NewEventBus(16)
 	log := logger.StdLogger{}
 
@@ -28,7 +34,7 @@ func main() {
 	store.SetEventBus(bus)
 
 	pool := worker.NewPool(3, 16)
-	pool.Start()
+	pool.Start(ctx)
 
 	processingDone := make(chan struct{})
 	go func() {
@@ -40,6 +46,11 @@ func main() {
 
 		for {
 			select {
+			case <-ctx.Done():
+				eventsCh = nil
+				resultsCh = nil
+				doneCh = nil
+
 			case ev, ok := <-eventsCh:
 				if !ok {
 					eventsCh = nil
@@ -70,23 +81,46 @@ func main() {
 	}()
 
 	scanner := bufio.NewScanner(os.Stdin)
-	if err := run(store, pool, scanner); err != nil {
-		if errors.Is(err, io.EOF) {
+	runErr := run(ctx, store, pool, scanner)
+
+	if runErr != nil {
+		if errors.Is(runErr, io.EOF) {
 			fmt.Println("Ввод закончился, выходим.")
-		} else {
-			fmt.Println("Ошибка:", err)
+		} else if !errors.Is(runErr, ctx.Err()) {
+			fmt.Println("Ошибка:", runErr)
 		}
 	}
 
+	fmt.Println()
+	fmt.Println("Завершение работы...")
+
 	pool.CloseJobs()
-	bus.Close()
+	stop()
+	pool.Wait()
 	<-processingDone
+	bus.Close()
+
+	submitted, processed, timedOut := pool.Stats()
+	fmt.Println()
+	fmt.Println("Итоговая статистика:")
+	fmt.Printf("   Отправлено на обработку : %d\n", submitted)
+	fmt.Printf("   Успешно обработано      : %d\n", processed)
+	fmt.Printf("   Превышен таймаут        : %d\n", timedOut)
+
+	fmt.Println()
+	fmt.Println("Приложение корректно завершено.")
 }
 
-func run(store *storage.MemoryStorage, pool *worker.Pool, scanner *bufio.Scanner) error {
+func run(ctx context.Context, store *storage.MemoryStorage, pool *worker.Pool, scanner *bufio.Scanner) error {
 	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
 		printMenu()
-		command, err := readLine(scanner)
+		command, err := readLine(ctx, scanner)
 		if err != nil {
 			return err
 		}
@@ -96,23 +130,23 @@ func run(store *storage.MemoryStorage, pool *worker.Pool, scanner *bufio.Scanner
 				return err
 			}
 		case "2":
-			if err := handleListByID(store, scanner); err != nil {
+			if err := handleListByID(ctx, store, scanner); err != nil {
 				return err
 			}
 		case "3":
-			if err := updateTaskStatus(store, scanner); err != nil {
+			if err := updateTaskStatus(ctx, store, scanner); err != nil {
 				return err
 			}
 		case "4":
-			if err := deleteTask(store, scanner); err != nil {
+			if err := deleteTask(ctx, store, scanner); err != nil {
 				return err
 			}
 		case "5":
-			if err := handleListByStatus(store, scanner); err != nil {
+			if err := handleListByStatus(ctx, store, scanner); err != nil {
 				return err
 			}
 		case "6":
-			if err := addTask(store, scanner); err != nil {
+			if err := addTask(ctx, store, scanner); err != nil {
 				return err
 			}
 		case "7":
@@ -142,16 +176,32 @@ func printMenu() {
 	fmt.Print("Выберите пункт: ")
 }
 
-func readLine(scanner *bufio.Scanner) (string, error) {
-	s, ok := cli.ReadLine(scanner)
-	if !ok {
-		return "", io.EOF
+func readLine(ctx context.Context, scanner *bufio.Scanner) (string, error) {
+	type result struct {
+		text string
+		err  error
 	}
-	return s, nil
+
+	resCh := make(chan result, 1)
+	go func() {
+		s, ok := cli.ReadLine(scanner)
+		if !ok {
+			resCh <- result{err: io.EOF}
+			return
+		}
+		resCh <- result{text: s}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-resCh:
+		return res.text, res.err
+	}
 }
 
-func readTaskID(scanner *bufio.Scanner) (int, error) {
-	raw, err := readLine(scanner)
+func readTaskID(ctx context.Context, scanner *bufio.Scanner) (int, error) {
+	raw, err := readLine(ctx, scanner)
 	if err != nil {
 		return 0, err
 	}
@@ -169,10 +219,10 @@ func handleListAll(store *storage.MemoryStorage) error {
 	return nil
 }
 
-func handleListByID(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
+func handleListByID(ctx context.Context, store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 	fmt.Println()
 	fmt.Print("Введите ID задачи: ")
-	n, err := readTaskID(scanner)
+	n, err := readTaskID(ctx, scanner)
 	if err != nil {
 		return handleError(err)
 	}
@@ -197,10 +247,10 @@ func handleNewTasks(store *storage.MemoryStorage, pool *worker.Pool) error {
 	return nil
 }
 
-func updateTaskStatus(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
+func updateTaskStatus(ctx context.Context, store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 	fmt.Println()
 	fmt.Print("Введите ID задачи: ")
-	n, err := readTaskID(scanner)
+	n, err := readTaskID(ctx, scanner)
 	if err != nil {
 		return handleError(err)
 	}
@@ -210,7 +260,7 @@ func updateTaskStatus(store *storage.MemoryStorage, scanner *bufio.Scanner) erro
 	}
 	fmt.Println()
 	fmt.Print("Выберите статус: ")
-	status, err := readLine(scanner)
+	status, err := readLine(ctx, scanner)
 	if err != nil {
 		return handleError(err)
 	}
@@ -229,10 +279,10 @@ func updateTaskStatus(store *storage.MemoryStorage, scanner *bufio.Scanner) erro
 	return nil
 }
 
-func deleteTask(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
+func deleteTask(ctx context.Context, store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 	fmt.Println()
 	fmt.Print("Введите ID задачи: ")
-	n, err := readTaskID(scanner)
+	n, err := readTaskID(ctx, scanner)
 	if err != nil {
 		return handleError(err)
 	}
@@ -243,10 +293,10 @@ func deleteTask(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 	return nil
 }
 
-func handleListByStatus(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
+func handleListByStatus(ctx context.Context, store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 	fmt.Println()
 	fmt.Print("Выберите статус: ")
-	status, err := readLine(scanner)
+	status, err := readLine(ctx, scanner)
 	if err != nil {
 		return handleError(err)
 	}
@@ -259,15 +309,15 @@ func handleListByStatus(store *storage.MemoryStorage, scanner *bufio.Scanner) er
 	return nil
 }
 
-func addTask(store *storage.MemoryStorage, scanner *bufio.Scanner) error {
+func addTask(ctx context.Context, store *storage.MemoryStorage, scanner *bufio.Scanner) error {
 	fmt.Println()
 	fmt.Print("Введите название задачи: ")
-	title, err := readLine(scanner)
+	title, err := readLine(ctx, scanner)
 	if err != nil {
 		return handleError(err)
 	}
 	fmt.Print("Введите статус задачи: ")
-	status, err := readLine(scanner)
+	status, err := readLine(ctx, scanner)
 	if err != nil {
 		return handleError(err)
 	}

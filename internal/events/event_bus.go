@@ -8,14 +8,12 @@ import (
 // EventBus — шина событий.
 type EventBus struct {
 	events chan model.Event
-	done   chan struct{}
 }
 
 // NewEventBus создаёт шину.
 func NewEventBus(buffer int) *EventBus {
 	return &EventBus{
 		events: make(chan model.Event, buffer),
-		done:   make(chan struct{}),
 	}
 }
 
